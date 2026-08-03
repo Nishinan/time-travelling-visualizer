@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import shutil
 import json
@@ -1254,6 +1255,96 @@ def get_all_text():
     return make_response(result, 200)
 
 
+# Where /registerEIFBundleArray parks uploaded arrays until the matching
+# /registerEIFBundle call claims them. Kept beside the bundles rather than in
+# /tmp so a large upload can't fill a small tmpfs, and so an interrupted
+# two-step upload leaves visible debris instead of vanishing on reboot.
+EIF_ARRAY_STAGING_ROOT = EIF_BUNDLE_ROOT / "_incoming"
+
+# sample_id is used directly as a directory name, so it has to be constrained to
+# characters that can't walk out of EIF_BUNDLE_ROOT ("..", "/", NUL). Matches the
+# isSafeSegment check the EIF report frontend applies to the same ids.
+_SAFE_SAMPLE_ID = re.compile(r"^[\w-]+$")
+
+
+def _is_safe_sample_id(sample_id: str) -> bool:
+    return bool(_SAFE_SAMPLE_ID.match(sample_id))
+
+# Arrays a bundle may stream in ahead of its JSON, and the file each becomes.
+EIF_STAGED_ARRAY_KINDS = {
+    "embeddings": ("epochs", "epoch_1", "embeddings.npy"),
+    "projection": ("visualize", "projection.npy"),  # method dir is only known at register time
+}
+
+
+def _staged_array_path(sample_id: str, kind: str) -> Path:
+    return EIF_ARRAY_STAGING_ROOT / sample_id / f"{kind}.npy"
+
+
+@app.route('/registerEIFBundleArray', methods=['POST'])
+@cross_origin()
+def register_eif_bundle_array():
+    """Stream one .npy of a bundle to disk, ahead of its /registerEIFBundle call.
+
+    Exists because embeddings inlined as JSON numbers cost ~12 bytes per float:
+    a 3839x4096 bundle serialises to ~182 MB of text that both ends must hold
+    whole, which overruns nginx's client_max_body_size and spikes server memory
+    into the GBs. The same array as raw .npy is 63 MB in float32, 31 MB in
+    float16, and streams to disk in constant memory.
+
+    Inlined embeddings still work and are still the default for existing
+    callers — this is an opt-in fast path, not a replacement.
+    """
+    sample_id = str(request.args.get("sample_id", "")).strip()
+    kind = str(request.args.get("kind", "")).strip()
+
+    if not sample_id or not _is_safe_sample_id(sample_id):
+        return jsonify({"status": "error", "message": "a filesystem-safe sample_id is required"}), 400
+    if kind not in EIF_STAGED_ARRAY_KINDS:
+        return jsonify({
+            "status": "error",
+            "message": f"kind must be one of {sorted(EIF_STAGED_ARRAY_KINDS)}",
+        }), 400
+
+    dest = _staged_array_path(sample_id, kind)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    # Stream rather than request.get_data(): the point of this endpoint is to
+    # never hold the whole array in memory.
+    written = 0
+    with open(dest, "wb") as f:
+        while True:
+            chunk = request.stream.read(1 << 20)
+            if not chunk:
+                break
+            f.write(chunk)
+            written += len(chunk)
+
+    if written == 0:
+        dest.unlink(missing_ok=True)
+        return jsonify({"status": "error", "message": "empty request body"}), 400
+
+    # Fail here rather than at register time: a truncated upload that still
+    # parses as .npy would otherwise register as a valid-looking bundle.
+    try:
+        staged = np.load(dest, mmap_mode="r")
+        shape = list(staged.shape)
+        dtype = str(staged.dtype)
+        del staged
+    except Exception as exc:
+        dest.unlink(missing_ok=True)
+        return jsonify({"status": "error", "message": f"uploaded bytes are not a readable .npy: {exc}"}), 400
+
+    return jsonify({
+        "status": "success",
+        "sample_id": sample_id,
+        "kind": kind,
+        "bytes": written,
+        "shape": shape,
+        "dtype": dtype,
+    })
+
+
 @app.route('/registerEIFBundle', methods=['POST'])
 @cross_origin()
 def register_eif_bundle():
@@ -1282,14 +1373,48 @@ def register_eif_bundle():
     embeddings = bundle.get("embeddings")
     projection = bundle.get("projection")
 
+    # Two ways to deliver the arrays. Inline lists are the original path and stay
+    # the default; arrays_uploaded means they already arrived as .npy via
+    # /registerEIFBundleArray, which is the only workable route once a bundle is
+    # large enough that its JSON form would be hundreds of MB.
+    arrays_uploaded = bool(bundle.get("arrays_uploaded"))
+
     if not isinstance(labels, list) or not isinstance(text_list, list):
         return jsonify({"status": "error", "message": "bundle.labels and bundle.text_list must be lists"}), 400
-    if not isinstance(embeddings, list) or not isinstance(projection, list):
-        return jsonify({"status": "error", "message": "bundle.embeddings and bundle.projection must be lists"}), 400
 
     num_points = len(labels)
-    if len(text_list) != num_points or len(embeddings) != num_points or len(projection) != num_points:
+    if len(text_list) != num_points:
         return jsonify({"status": "error", "message": "All bundle arrays must have the same length"}), 400
+
+    staged_arrays = {}
+    if arrays_uploaded:
+        if not _is_safe_sample_id(sample_id):
+            return jsonify({"status": "error", "message": "arrays_uploaded requires a filesystem-safe sample_id"}), 400
+        for kind in ("embeddings", "projection"):
+            staged = _staged_array_path(sample_id, kind)
+            if not staged.exists():
+                return jsonify({
+                    "status": "error",
+                    "message": f"bundle.arrays_uploaded is set but no staged {kind} found for {sample_id}; "
+                               f"POST it to /registerEIFBundleArray first",
+                }), 400
+            try:
+                head = np.load(staged, mmap_mode="r")
+                rows = head.shape[0]
+                del head
+            except Exception as exc:
+                return jsonify({"status": "error", "message": f"staged {kind} is unreadable: {exc}"}), 400
+            if rows != num_points:
+                return jsonify({
+                    "status": "error",
+                    "message": f"staged {kind} has {rows} rows but bundle declares {num_points} points",
+                }), 400
+            staged_arrays[kind] = staged
+    else:
+        if not isinstance(embeddings, list) or not isinstance(projection, list):
+            return jsonify({"status": "error", "message": "bundle.embeddings and bundle.projection must be lists"}), 400
+        if len(embeddings) != num_points or len(projection) != num_points:
+            return jsonify({"status": "error", "message": "All bundle arrays must have the same length"}), 400
 
     target_dir = EIF_BUNDLE_ROOT / sample_id
     method_dir = target_dir / "visualize" / f"{vis_method}_{vis_id}"
@@ -1411,8 +1536,25 @@ def register_eif_bundle():
     if predictions is not None:
         np.save(epoch_dir / "predictions.npy", np.asarray(predictions, dtype=np.float32))
 
-    np.save(epoch_dir / "embeddings.npy", np.asarray(embeddings, dtype=np.float32))
-    np.save(vis_dir / "projection.npy", np.asarray(projection, dtype=np.float32))
+    if arrays_uploaded:
+        # Land the staged uploads as float32 regardless of what was sent. Halving
+        # precision is worth it on the wire, but several readers (server_utils'
+        # kNN seeding and attribute serving) np.load these without casting, and
+        # float16 there means slower sklearn paths and lossy distance sums. The
+        # saving that matters is transfer, not disk.
+        #
+        # Staging exists because the directories are only created above: writing
+        # straight to the final path would be undone by the overwrite rmtree.
+        for kind, dest in (
+            ("embeddings", epoch_dir / "embeddings.npy"),
+            ("projection", vis_dir / "projection.npy"),
+        ):
+            staged = np.load(staged_arrays[kind])
+            np.save(dest, staged.astype(np.float32, copy=False))
+        shutil.rmtree(EIF_ARRAY_STAGING_ROOT / sample_id, ignore_errors=True)
+    else:
+        np.save(epoch_dir / "embeddings.npy", np.asarray(embeddings, dtype=np.float32))
+        np.save(vis_dir / "projection.npy", np.asarray(projection, dtype=np.float32))
 
     vis_info = {
         "content_path": str(target_dir),
