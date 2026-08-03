@@ -685,9 +685,21 @@ type PreparedEmbedding = {
     categoryColors: string[] | null;
 };
 
+// The prefix in text_list already carries the token index and, for probes, the
+// side and role \u2014 `O136` is output token 136, `XT136` is the test target at 136.
+// So a label reads "O136:  fmt" / "XT136:  fmt" and needs no separate point id.
+//
+// The pattern covers every bundle kind: `P`/`O` for a plain bundle, `TC`/`TS`/`TT`
+// and `XC`/`XS`/`XT` for a probe, `AP`/`AA`/`BP`/`BA` for an arbitrary pair.
+// A prefix missing from this list falls into the generic branch below and comes
+// out as "3588. BP1059: \u2026", bolting the point index onto a string that already
+// carries the token index \u2014 which is how both the probe and pair prefixes were
+// first noticed as missing.
+//
+// Kept in sync with formatPointLabel in the EIF report's plotOverlay.ts.
 function formatPointLabel(id: number, rawLabel: string, showLabel: boolean, showIndex: boolean): string {
     const normalized = rawLabel.replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
-    const tokenMatch = normalized.match(/^([PO]\d+):\s*(.*)$/);
+    const tokenMatch = normalized.match(/^([PO]\d+|[TX][CST]\d+|[AB][PA]\d+):\s*(.*)$/);
 
     if (tokenMatch) {
         const prefix = tokenMatch[1];
@@ -1100,10 +1112,18 @@ export const ChartComponent = memo(() => {
                 category[position] = categoryIndex;
             }
 
+            // Tooltip: name the token and its class, not the raw indices. For a
+            // text bundle "Index: 233 / Label: 5" says nothing a reader can act
+            // on, while textData already holds "XT136:  fmt" and labelDict turns
+            // 5 into "test_target". Datasets without textData (classification)
+            // fall back to the index, but still get the class name.
             const label = inherentLabelData[rawIndex] ?? 0;
+            const labelName = labelDict?.get(label) ?? `Label: ${label}`;
+            const head = formatPointLabel(rawIndex, textData?.[rawIndex] ?? '', true, true)
+                || `Index: ${rawIndex}`;
             const text = np !== undefined
-                ? `Index: ${rawIndex}\nLabel: ${label}\nNP: ${(np * 100).toFixed(0)}%`
-                : `Index: ${rawIndex}\nLabel: ${label}`;
+                ? `${head}\n${labelName}\nNP: ${(np * 100).toFixed(0)}%`
+                : `${head}\n${labelName}`;
             dataPoints.push({
                 x: px,
                 y: py,
@@ -1125,7 +1145,7 @@ export const ChartComponent = memo(() => {
             dataPoints,
             categoryColors: categoryColorList.length > 0 ? categoryColorList : null,
         };
-    }, [colorDict, epochData, filteredIndices, inherentLabelData, highlightedSet, targetPosByRaw, blendFrom, blendProgress, distortionLensOn, pointNpByRaw]);
+    }, [colorDict, epochData, filteredIndices, inherentLabelData, highlightedSet, targetPosByRaw, blendFrom, blendProgress, distortionLensOn, pointNpByRaw, labelDict, textData]);
 
     const posMap = useMemo(() => {
         const m = new Map<number, number>();
@@ -1327,6 +1347,13 @@ export const ChartComponent = memo(() => {
             width={dimensions.width || undefined}
             height={dimensions.height || undefined}
             config={{ mode: mode, colorScheme: 'light', pointSize: pointSize }}
+            // Empty (but non-null) turns off embedding-atlas's own label
+            // generation. Left unset it density-clusters the points in a worker
+            // to invent cluster names — labels we neither want (NeighborOverlay
+            // draws per-point ones) nor can rely on: when the worker fails to
+            // start the await never settles and the view sits on
+            // "Generating labels..." indefinitely.
+            labels={[]}
             tooltip={tooltip}
             selection={controlledSelection}
             onTooltip={(v) => {
